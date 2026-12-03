@@ -62,6 +62,7 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
     #that the file it references still exists on the filesystem
     my $redis        = LANraragi::Model::Config->get_redis;
     my $redis_search = LANraragi::Model::Config->get_redis_search;
+    my $redis_config = LANraragi::Model::Config->get_redis_config;
     my $replace_dupe = LANraragi::Model::Config->get_replacedupe;
     my $isdupe       = $redis->exists($id) && -e get_archive_path( $redis, $id );
 
@@ -81,10 +82,32 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
         return ( 409, $id, $filename, $msg );
     }
 
-    # If we are replacing an existing one, just remove the old one first.
+    # If we are replacing an existing file, remove the old one first.
     if ($replace_dupe) {
-        $logger->debug("Delete archive $id before replacing it.");
-        LANraragi::Model::Archive::delete_archive($id);
+
+        if ($isdupe) {
+            $logger->debug("Deleting existing version of archive $id.");
+
+            # Basic case, delete an exact ID match.
+            LANraragi::Model::Archive::delete_archive($id);
+        }
+        elsif (-e $output_file) {
+
+            $logger->debug("Deleting existing file with the same name as the uploaded file: $output_file");
+            # More complex, the new file doesn't match an existing ID, but it matches an existing filename. 
+            # We need to find the ID of the file with that name and delete it. 
+            my $existing_id = $redis_config->hget("LRR_FILEMAP", (IS_UNIX ? encode_utf8($output_file) : $output_file));
+
+            if ($redis->exists($existing_id)) {
+                $logger->debug("Found existing file with the same name, ID: $existing_id. Deleting it.");
+                LANraragi::Model::Archive::delete_archive($existing_id);
+            } else {
+                # We didn't find an equivalent in the filemap. (potentially due to filesystem encoding)
+                # The only thing we can do here is delete the file manually and leave cleanup to Shinobu. 
+                $logger->warn("Found existing file with the same name, but no matching ID in Redis. Deleting the file as-is.");
+                unlink_path $output_file;
+            }
+        }
     }
 
     # Add the file to the database ourselves so Shinobu doesn't do it
@@ -148,6 +171,7 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
     add_arcsize( $redis, $id );
     $redis->quit();
     $redis_search->quit();
+    $redis_config->quit();
 
     # Generate thumbnail
     my $thumbdir = LANraragi::Model::Config->get_thumbdir;
@@ -193,13 +217,14 @@ sub download_url ( $url, $ua ) {
 
     # Download the URL, with 5 maximum redirects and unlimited response size.
     my $filename = "Not_an_archive";
-    my ( $tx, $content_disp );
+    my ( $tx, $content_disp, $content_type );
 
     my $attempts = 0;
 
     while ( !$content_disp && $attempts < 5 ) {
         $tx           = $ua->max_response_size(0)->max_redirects(5)->get($url);
         $content_disp = $tx->result->headers->content_disposition;
+        $content_type = $tx->result->headers->content_type;
 
         unless ($content_disp) {
             $logger->warn("No valid Content-Disposition header received, waiting and retrying... (attempt $attempts / 5)");
@@ -220,17 +245,29 @@ sub download_url ( $url, $ua ) {
     }
 
     $logger->debug("Content-Disposition Header: $content_disp");
+    $logger->debug("Content-Type Header: $content_type");
     if ( $content_disp =~ /.*filename=\"(.*)\".*/gim ) {
-        $filename = Encode::decode('iso-8859-1', $1 );
+        my $temp = $1;
+        # This field should be Latin1 but sometimes it is not so use Content-Type
+        # as a hint on what to do
+        if ( $content_type =~ /.*charset=UTF-8.*/gim ) {
+            $filename = Encode::decode( "utf-8", $temp );
+        } else {
+            $filename = Encode::decode( "iso-8859-1", $temp );
+        }
     } elsif ( $content_disp =~ /.*filename\*=UTF-8''(.*)/gim ) {
         # This is an UTF8 filename as per rfc5987.
         # URL-decode to get the full filename.
-        $filename = Encode::decode('utf8', uri_unescape( $1 ) );
+        $filename = Encode::decode( "utf-8", uri_unescape( $1 ) );
     } elsif ( $url =~ /([^\/]+)\/?$/gm ) {
         # Fallback to the last element of the URL as the filename.
         $logger->debug("No filename found in header, using URL as filename.");
         # Also URL/utf8 decode just in case
-        $filename = Encode::decode('utf8', uri_unescape( $1 ) );
+        $filename = Encode::decode( "utf-8", uri_unescape( $1 ) );
+    }
+
+    if ( !IS_UNIX ) {
+        $filename = encode_utf8( $filename );
     }
 
     $logger->debug("Filename: $filename");
@@ -256,7 +293,7 @@ sub download_url ( $url, $ua ) {
 
     # To support long paths use a temp file and then move it to the final location using long-path compatible methods
     my $mojo_temp = tmpnam();
-    if ( !$tx->result->save_to( $mojo_temp ) ) {
+    if ( !$tx->result->content->asset->move_to( $mojo_temp ) ) {
         die("Could not move uploaded file $filename to $mojo_temp");
     }
 

@@ -10,52 +10,40 @@ env:
 name: Continuous Delivery 
 jobs:
 
-  buildDockerArm:
-    name: Build Docker Images (ARM)
-    runs-on: ubuntu-24.04-arm
+  buildDocker:
+    name: Build Docker Images
+    runs-on: ${{ matrix.variant.runner }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - linux/arm/v6
-          - linux/arm/v7
-          - linux/arm64
+        variant:
+          - platform: linux/arm/v6
+            runner: ubuntu-24.04-arm
+          - platform: linux/arm/v7
+            runner: ubuntu-24.04-arm
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - platform: linux/386
+            runner: ubuntu-24.04
+          - platform: linux/amd64
+            runner: ubuntu-24.04
     steps:
     - uses: actions/checkout@v6
     - name: Docker builder
       uses: ./.github/actions/docker-builder
       with:
-        platform: ${{ matrix.platform }}
-        docker-username: ${{ secrets.DOCKER_USERNAME }}
-        docker-password: ${{ secrets.DOCKER_PASSWORD }}
-
-  buildDockerx86:
-    name: Build Docker Images (x86)
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - linux/386
-          - linux/amd64
-    steps:
-    - uses: actions/checkout@v6
-    - name: Docker builder
-      uses: ./.github/actions/docker-builder
-      with:
-        platform: ${{ matrix.platform }}
+        platform: ${{ matrix.variant.platform }}
         docker-username: ${{ secrets.DOCKER_USERNAME }}
         docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
   mergeDocker:
     name: Merge Docker Images
     runs-on: ubuntu-24.04
-    needs:
-      - buildDockerArm
-      - buildDockerx86
+    needs: buildDocker
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/docker-merge
+      - name: Docker merge
+        uses: ./.github/actions/docker-merge
         with:
           docker-username: ${{ secrets.DOCKER_USERNAME }}
           docker-password: ${{ secrets.DOCKER_PASSWORD }}
@@ -67,35 +55,21 @@ jobs:
     - uses: actions/checkout@v6
       with:
         submodules: true
+    - name: Install .NET SDK
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: |
+          11.0.x
     - name: Setup MSYS2 UCRT64
       uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
         update: true
-        # Keep in sync with tools/build/windows/install-deps.sh
-        install: >-
-          mingw-w64-ucrt-x86_64-perl
-          mingw-w64-ucrt-x86_64-perl-win32-api
-          mingw-w64-ucrt-x86_64-openssl
-          mingw-w64-ucrt-x86_64-imagemagick
-          mingw-w64-ucrt-x86_64-libjxl
-          mingw-w64-ucrt-x86_64-libheif
-          mingw-w64-ucrt-x86_64-ghostscript
-          mingw-w64-ucrt-x86_64-zlib
-          mingw-w64-ucrt-x86_64-lzo2
-          mingw-w64-ucrt-x86_64-libarchive
-          mingw-w64-ucrt-x86_64-ca-certificates
-          mingw-w64-ucrt-x86_64-libvips
-          libxcrypt
-          unzip
-          mingw-w64-ucrt-x86_64-gcc
-          mingw-w64-ucrt-x86_64-make
-          make
-          mingw-w64-ucrt-x86_64-diffutils
-          libbz2-devel
-          patch
-          mingw-w64-ucrt-x86_64-nodejs
-          mingw-w64-ucrt-x86_64-tools
+        cache: false
+    - name: Install deps
+      shell: msys2 {0}
+      run: |
+        ./tools/build/windows/install-deps.sh
     - name: Build
       shell: msys2 {0}
       run: |
@@ -109,7 +83,6 @@ jobs:
     - name: Build MSI Installer
       run: |
         choco uninstall wixtoolset
-        choco install wixtoolset --version 3.14.0 --allow-downgrade --force
         ./tools/build/windows/build-installer.ps1
     - name: Upload Installer
       uses: actions/upload-artifact@v7

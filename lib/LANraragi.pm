@@ -6,14 +6,14 @@ use open ':std', ':encoding(UTF-8)';
 
 use Mojo::Base 'Mojolicious';
 use Mojo::File;
-use Mojo::JSON qw(decode_json encode_json);
+use Mojo::JSON;
 use Storable;
 use Sys::Hostname;
 use Config;
 use URI::Escape;
 use Time::HiRes qw(gettimeofday);
 
-use LANraragi::Utils::Generic    qw(start_shinobu start_minion);
+use LANraragi::Utils::Generic    qw(start_shinobu start_minion get_version);
 use LANraragi::Utils::Logging    qw(get_logger get_logdir);
 use LANraragi::Utils::Plugins    qw(get_plugins);
 use LANraragi::Utils::TempFolder qw(get_temp);
@@ -24,6 +24,9 @@ use LANraragi::Utils::I18NInitializer;
 
 use LANraragi::Model::Search;
 use LANraragi::Model::Config;
+use LANraragi::Model::Plugins;
+use LANraragi::Model::Registry;
+use LANraragi::Model::Server;
 use LANraragi::Model::Setup      qw(first_install_actions);
 use LANraragi::Model::Metrics;
 
@@ -42,12 +45,11 @@ sub startup {
     say "";
     say "ｷﾀ━━━━━━(ﾟ∀ﾟ)━━━━━━!!!!!";
 
-    # Load package.json to get version/vername/description
-    my $packagejson = decode_json( Mojo::File->new('package.json')->slurp );
+    my $version_info = get_version;
 
-    my $version = $packagejson->{version};
-    my $vername = $packagejson->{version_name};
-    my $descstr = $packagejson->{description};
+    my $version = $version_info->{version};
+    my $vername = $version_info->{version_name};
+    my $descstr = $version_info->{description};
 
     my $secret          = "";
     my $secretfile_path = get_temp . "/oshino";
@@ -77,6 +79,9 @@ sub startup {
     $self->helper( LRR_VERSION => sub { return $version; } );
     $self->helper( LRR_VERNAME => sub { return $vername; } );
     $self->helper( LRR_DESC    => sub { return $descstr; } );
+
+    #Helper to JSON-encode a value for safe embedding in templates
+    $self->helper( json_esc => sub { shift; return Mojo::JSON::to_json(shift); } );
 
     #Helper to build logger objects quickly
     $self->helper(
@@ -136,6 +141,25 @@ sub startup {
     # through LRR's rotating logger pipeline.
     $self->log( get_logger( "Mojolicious", "mojo" ) );
 
+    # Reconcile discovered plugins with Redis state.
+    my $redis_config = $self->LRR_CONF->get_redis_config;
+    LANraragi::Model::Plugins::scan_plugins($redis_config);
+
+    # Refresh plugin registries at server start. 
+    # This doesn't really help long-running servers, but those can just hit manual refreshes
+    # in the Registry UI. 
+    foreach my $registry ( LANraragi::Model::Registry::get_registry_list($redis_config) ) {
+        my $registry_id = $registry->{id};
+        my ( $status, undef, $error ) = LANraragi::Model::Registry::refresh_registry( $registry_id, $redis_config );
+        unless ( $status == 200 ) {
+            $self->LRR_LOGGER->warn("Startup refresh of registry '$registry_id' failed: $error");
+        }
+    }
+
+    # Reset restart flag.
+    LANraragi::Model::Server::clear_restart_pending($redis_config);
+    $redis_config->quit();
+
     #Plugin listing
     my @plugins = get_plugins("metadata");
     foreach my $pluginfo (@plugins) {
@@ -174,7 +198,6 @@ sub startup {
     say "Minion will use the Redis database at $miniondb";
     $self->plugin( 'Minion' => { Redis => "redis://$redispassword$miniondb" } );
     $self->LRR_LOGGER->info("Successfully connected to Minion database.");
-    $self->minion->missing_after(5);    # Clean up older workers after 5 seconds of unavailability
 
     LANraragi::Utils::Minion::add_tasks( $self->minion );
     $self->LRR_LOGGER->debug("Registered tasks with Minion.");
@@ -254,6 +277,27 @@ sub startup {
             LANraragi::Model::Metrics::collect_process_metrics( "http" );
             LANraragi::Model::Metrics::flush_request_metrics_to_redis();
         });
+
+        # Manage Mojo worker lifecycles
+        $self->hook(
+            before_server_start => sub {
+                my ( $server, $app ) = @_;
+
+                # track all active workers.
+                $server->on(
+                    spawn => sub {
+                        my ( $prefork, $pid ) = @_;
+                        LANraragi::Model::Metrics::register_worker($pid);
+                    }
+                );
+                $server->on(
+                    reap => sub {
+                        my ( $prefork, $pid ) = @_;
+                        LANraragi::Model::Metrics::unregister_worker($pid);
+                    }
+                );
+            }
+        );
 
         $self->LRR_LOGGER->info("Metrics collection is enabled.");
 

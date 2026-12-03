@@ -120,6 +120,8 @@ sub get_opds_data {
         $arcdata->{mimetype} = "application/x-cbr";
     } elsif ( $file =~ /^(.*\/)*.+\.(epub)$/ ) {
         $arcdata->{mimetype} = "application/epub+zip";
+    } elsif ( $file =~ /^(.*\/)*.+\.(cbw)$/ ) {
+        $arcdata->{mimetype} = "application/xml";
     } else {
         $arcdata->{mimetype} = "application/x-cbz";
     }
@@ -144,7 +146,7 @@ sub render_archive_page {
     my @images = get_filelist( $archive, $id );
 
     # If the page number is invalid, use the first page.
-    if ( $page > scalar @images ) {
+    if ( $page < 1 || $page > scalar @images ) {
         $page = 1;
     }
 

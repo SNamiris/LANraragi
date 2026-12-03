@@ -1,14 +1,12 @@
 package LANraragi::Controller::Config;
 use Mojo::Base 'Mojolicious::Controller';
 
-use LANraragi::Utils::Generic  qw(generate_themes_header generate_css_detail);
+use LANraragi::Utils::Generic  qw(generate_themes_header generate_css_detail get_authenticator);
 use LANraragi::Utils::String   qw(trim trim_CRLF);
 use LANraragi::Utils::Database qw(save_computed_tagrules);
 use LANraragi::Utils::Tags     qw(tags_rules_to_array replace_CRLF restore_CRLF);
 use Mojo::JSON                 qw(encode_json);
 use LANraragi::Utils::Redis    qw(redis_encode);
-
-use Authen::Passphrase::BlowfishCrypt;
 
 # Render the configuration page
 sub index {
@@ -53,7 +51,8 @@ sub index {
         csslist            => generate_css_detail,
         replacedupe        => $self->LRR_CONF->get_replacedupe,
         language           => $self->LRR_CONF->get_language,
-        excludednamespaces => $self->LRR_CONF->get_excludednamespaces
+        excludednamespaces => $self->LRR_CONF->get_excludednamespaces,
+        ignoredfiles       => $self->LRR_CONF->get_ignoredfiles
     );
 }
 
@@ -80,6 +79,7 @@ sub save_config {
         theme              => scalar $self->req->param('theme'),
         language           => scalar $self->req->param('language'),
         excludednamespaces => scalar $self->req->param('excludednamespaces'),
+        ignoredfiles       => scalar $self->req->param('ignoredfiles'),
 
         # For checkboxes,
         # we check if the parameter exists in the POST to return either 1 or 0.
@@ -108,14 +108,7 @@ sub save_config {
         my $password = $self->req->param('newpassword');
 
         if ( $password ne "" ) {
-            my $ppr = Authen::Passphrase::BlowfishCrypt->new(
-                cost        => 8,
-                salt_random => 1,
-                passphrase  => $password,
-            );
-
-            my $pass_hashed = $ppr->as_rfc2307;
-            $confhash{password} = $pass_hashed;
+            $confhash{password} = "{CRYPT}" . get_authenticator->hash_password( $password );
         }
     }
 
@@ -131,6 +124,13 @@ sub save_config {
         || $confhash{sizethreshold} =~ /\D+/ ) {
         $success   = 0;
         $errormess = "Invalid characters.";
+    }
+
+    # Files to ignore must be a valid regex
+    my $ignoredfiles = $confhash{ignoredfiles} // "";
+    if ( $ignoredfiles ne "" && !eval { qr/$ignoredfiles/; 1 } ) {
+        $success   = 0;
+        $errormess = "Invalid regular expression in Exclude files in Archives.";
     }
 
     #Did all the checks pass ?
